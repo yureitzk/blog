@@ -4,7 +4,7 @@
 	"singleQuote": true,
 	"jsxSingleQuote": true,
 	"semi": true,
-	"printWidth": 80,
+	"printWidth": 140,
 	"proseWrap": "always",
 	"arrayBracketSpacing": false,
 	"plugins": ["prettier-plugin-astro"]
