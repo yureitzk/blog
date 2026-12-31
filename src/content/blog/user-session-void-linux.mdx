@@ -1,0 +1,270 @@
+---
+title: 'User session setup on Void Linux'
+date: 2026-12-28
+description: Managing startup programs, user services, D-Bus, and cron on a Void Linux desktop.
+tags: [void linux, d-bus, linux]
+keywords: [void linux, d-bus, elogind, session management, runit, turnstile, xorg, fcron, cron, desktop]
+cover: '@assets/img/thumbnails/user-session-void-linux.png'
+---
+
+## Intro
+
+Here I'd like to share my thoughts and experiences with running Void Linux with a semi-typical desktop experience. The practices and
+principles described here also apply to other Linux distributions where a minimal installation is an option and where systemd is not being
+used.
+
+## Startup programs
+
+Usually, when it comes to autostarting programs on a regular Linux desktop, I see people doing something like this:
+
+```sh title="~/.xinitrc"
+...
+xscreensaver &
+exec openbox-session
+```
+
+Which is fine on its own, and it works for the most part.
+
+However, what I don't like about this solution is that the parent of the process will be your init system. This means that if the X11
+server/WM dies, you'll end up with a process that is still running in the background. For me, personally, it's not a desirable behavior at
+all. It also gets worse when you start your X11 server again, because you'll just spawn or attempt to spawn another process...
+
+That's why I've been using this solution for a few years:
+
+```sh title="~/.xprofile"
+...
+run() {
+	if ! pgrep -u $USER -f "$1" ;
+	then
+		"$@" > /dev/null 2>&1 &
+	fi
+}
+
+run <program>
+```
+
+It solves multiple problems at once - no more duplicate processes in case of a full restart of X11 and, on top of that, now the parent of
+the process is your window manager, so the process will die automatically with it.
+
+It wasn't always desirable behavior, though, as I wanted some programs, like sound servers, to remain accessible even if X11 dies. The
+solution for running them is quite trivial:
+
+```sh title="~/.xprofile"
+...
+autostart="pipewire"
+
+for program in $autostart; do
+	pidof -s "$program" || "$program" &
+done >/dev/null 2>&1
+```
+
+However, even here I ran into some issues. Most programs have bugs or flaws in them, so sometimes I had to restart programs that were
+already running, and it wasn't really a good experience with programs that were started like above. And I also needed logs, proper ones,
+that are stored/rotated, not just logs that I see via `dmesg` or in `Xorg.0.log`, to debug issues with some programs that could appear days
+or even weeks before I noticed them.
+
+### Final solution
+
+Fortunately, Void Linux has a solution to this problem - `runit`.
+
+I've replaced most of my old `run <cmd>` lines with just one line:
+
+```sh title="~/.xprofile"
+...
+runsvdir "$SVDIR" >/dev/null 2>&1 &
+```
+
+All the programs I was running the old way are now simple `run` files in my `$SVDIR` directory!
+
+For example, here's what my [mpd](https://www.musicpd.org) runit service looks like:
+
+```text
+.
+├── log
+│   └── run
+└── run
+```
+
+```sh title="run"
+#!/bin/sh
+exec 2>&1
+[ -r conf ] && . ./conf
+exec mpd --no-daemon ${OPTS:-}
+```
+
+```sh title="log/run"
+#!/bin/sh
+exec vlogger -t mpd -p daemon
+```
+
+With this, all I need to do is type `sv <cmd> mpd` and runit will take care of the program's state.
+
+Some programs I run only when a GUI is available, and I don't really need them outside of my X11 session. In cases like this, I write the
+services in the following manner:
+
+```sh title="run"
+#!/bin/sh
+
+if ! pidof -s "$XDG_CURRENT_DESKTOP" >/dev/null; then
+  exit 1
+fi
+
+exec 2>&1
+exec alacritty --daemon --socket "${XDG_RUNTIME_DIR}/alacritty.sock"
+```
+
+The advantage of this solution is that you can have user-based, non-system-wide services that you can make GUI-agnostic quite easily.
+
+## D-Bus
+
+For some reason, when it comes to using it, I often had random issues with it. The setup below is the
+[recommended way](https://docs.voidlinux.org/config/session-management.html#d-bus) of doing this in Void Linux.
+
+```sh title="~/.xinitrc"
+...
+exec dbus-run-session <wm>
+```
+
+I don't really blame people who recommend this approach, because it's kinda the standard we have now, but it seems like it's not really the
+correct way of doing this if your setup is a bit more advanced than average.
+
+For example, here's a setup I had:
+
+```sh title="~/.xinitrc"
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
+	eval "$(dbus-launch --sh-syntax --exit-with-session)"
+	export DBUS_SESSION_BUS_ADDRESS
+	export DBUS_SESSION_BUS_PID
+	export DBUS_SESSION_BUS_WINDOWID
+	echo "$DBUS_SESSION_BUS_ADDRESS" > /tmp/dbus-$USER.env
+fi
+
+...
+exec <wm>
+```
+
+It had a few variants, but that was kinda my hack/workaround to expose the address and all the variables, since some programs didn't pick
+them up.
+
+But of course this mess is not something I'd want to stick with long term.
+
+I was searching online to see whether I was the only one with these random D-Bus issues or not, and I stumbled across a post on r/voidlinux
+where one of the maintainers mentioned that it's in fact possible to use [turnstile](https://github.com/chimera-linux/turnstile) to manage
+things like D-Bus and it's a somewhat superior way of doing it. I didn't really find any alternatives back then, even on other forums about
+non-systemd-based Linux distributions.
+
+To set it up, you just need to follow the [official docs](https://docs.voidlinux.org/config/services/user-services.html#turnstile).
+
+Install the package:
+
+```sh show-root-ps1
+xbps-install -S turnstile
+ln -s /etc/sv/turnstiled /var/service/
+```
+
+To ensure that a subset of services are started before login can proceed, these services can be listed in
+`~/.config/service/turnstile-ready/conf`, for example:
+
+```sh title="~/.config/service/turnstile-ready/conf"
+core_services="dbus foo"
+```
+
+Then symlink their example service to the user directory:
+
+```sh show-ps1
+mkdir -p ~/.config/service/dbus
+ln -s /usr/share/examples/turnstile/dbus.run ~/.config/service/dbus/run
+ln -s /usr/share/examples/turnstile/dbus.check ~/.config/service/dbus/check
+```
+
+In case you're using `elogind` (at the time of writing this note), you will also need to edit `/etc/turnstile/turnstiled.conf` and change
+`manage_rundir` to `no`.
+
+Keep in mind that you still need to run a system `dbus` daemon in `/var/service`.
+
+This makes `xinitrc` look like this (we don't need to launch any D-Bus session manually!):
+
+```sh title="~/.xinitrc"
+...
+exec <wm>
+```
+
+## Cron
+
+I've tried various cron daemons and my choice is [fcron](http://fcron.free.fr/), because it's a better fit for desktop systems. The main
+difference that I like is being able to execute tasks every x hours or minutes and it works in a way that's more intuitive for a desktop
+system, as opposed to a server, which usually has a much longer uptime.
+
+The setup process is quite straightforward (make sure to get rid of your current daemon first and back up all the tasks):
+
+```sh show-root-ps1
+xbps-install fcron
+ln -s /etc/sv/fcron /var/service/
+chmod 640 /etc/fcron/fcron.*
+chown root:fcron /etc/fcron/fcron.*
+```
+
+I also had to add my username to `/etc/fcron/fcron.allow` above the `root` user. After all of that, you should be able to normally call
+`crontab` and see this:
+
+```sh show-first-ps1
+crontab
+fcrontab [-n] file [user|-u user]
+fcrontab { -l | -r | -e | -z } [-n] [user|-u user]
+fcrontab -h
+  -u user    specify user name.
+  -l         list user's current fcrontab.
+  -r         remove user's current fcrontab.
+  -e         edit user's current fcrontab.
+  -z         reinstall user's fcrontab from source code.
+  -n         ignore previous version of file.
+  -c f       make fcrontab use config file f.
+  -d         set up debug mode.
+  -h         display this help message.
+  -V         display version & infos about fcrontab.
+```
+
+Now all you need is to read [the project's official documentation](http://fcron.free.fr/doc/en/fcrontab.5.html) on the format used in
+`fcrontab` and adapt your jobs accordingly.
+
+### D-Bus compatibility
+
+It seems like compatibility between D-Bus and cron is relatively trivial to set up with systemd, and not so simple for distributions that
+avoid using it.
+
+I simply made a bootstrap script that I chain in my cron jobs in case they need access to D-Bus:
+
+```sh
+#!/bin/sh
+
+: "${DBUS_SESSION_BUS_ADDRESS:=unix:path=/run/user/$(id -u)/bus}"
+
+if [ -d "$TURNSTILE_ENV_DIR" ]; then
+	echo "$DBUS_SESSION_BUS_ADDRESS" > "$TURNSTILE_ENV_DIR"/DBUS_SESSION_BUS_ADDRESS
+fi
+
+export DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+```
+
+And then something like this in fcrontab:
+
+```fcrontab
+@ 15 . ~/.local/bin/bootstrap_cron.sh && ~/.local/bin/script.sh
+```
+
+## Xorg
+
+I don't really change much in the X11 server, besides one setting, that is mostly safe to change for people who use smaller desktop
+environments or window managers:
+
+```conf title="/etc/X11/Xwrapper.config"
+needs_root_rights = no
+```
+
+## Final
+
+I think that's pretty much all I can say about things that were hard to find/troubleshoot when I was setting up my desktop system. If
+something wasn't mentioned, it most likely means that it works out of the box or needs very little tinkering to get working.
+
+Other things like [firewall setup](/blog/void-linux-nftables) and [basic sandboxing](/blog/sanboxing-node-developer-environment) are already
+covered in my other posts, so if you're interested, you can take a look at them!
